@@ -214,6 +214,9 @@ function createTab(opts, { activate: doActivate = true } = {}) {
     theme: THEME,
     minimumContrastRatio: 1,
     windowsPty: isRemote(tab) ? undefined : { backend: 'conpty', buildNumber: 26200 },
+    // hyperlinks the program prints itself (OSC 8, as Claude Code does for URLs and files): without a handler xterm
+    // shows a "could potentially be dangerous" confirm and then fails to open a window, so open them like typed links
+    linkHandler: { allowNonHttpProtocols: true, activate: (_ev, uri) => openOscLink(tab, uri) },
   });
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
@@ -616,6 +619,21 @@ function logicalLine(term, y) {
     }
   }
   return { text, pos };
+}
+
+function openOscLink(tab, uri) {
+  let u;
+  try {
+    u = new URL(uri);
+  } catch {
+    return;
+  }
+  if (/^(https?|mailto):$/.test(u.protocol)) return deck.openUrl(uri);
+  if (u.protocol === 'file:') {
+    let p = decodeURIComponent(u.pathname);
+    if (/^\/[A-Za-z]:/.test(p)) p = p.slice(1); // file:///C:/x -> C:/x
+    return openFile(tab, p, '');
+  }
 }
 
 function registerFileLinks(tab) {
