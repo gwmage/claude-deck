@@ -307,6 +307,10 @@ kbd {
 .ctx-item .sc { color: var(--dim); font-size: 11px; }
 .ctx-sep { height: 1px; background: var(--line); margin: 4px 6px; }
 
+.files-badge {
+  display: inline-block; min-width: 16px; height: 16px; margin-left: 5px; padding: 0 4px; border-radius: 8px;
+  background: var(--accent, #e07a5f); color: #fff; font-size: 10px; font-weight: 600; line-height: 16px; text-align: center; vertical-align: 1px;
+}
 #toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 70; align-items: flex-end; }
 .toast {
   background: var(--panel-2); border: 1px solid #34353f; border-radius: 10px; padding: 10px 12px; box-shadow: 0 10px 30px #0009;
@@ -314,5 +318,10 @@ kbd {
 }
 .toast.error { border-color: #ff6b6b66; }
 .toast .tmsg { flex: 1; min-width: 0; line-height: 1.45; }
+.toast .toast-x {
+  flex: none; width: 22px; height: 22px; margin-right: -4px; padding: 0; border: 0; border-radius: 6px;
+  background: none; color: var(--dim); font-size: 16px; line-height: 1; cursor: pointer;
+}
+.toast .toast-x:hover { background: #ffffff14; color: inherit; }
 .toast .tmsg small { display: block; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @keyframes toastIn { from { transform: translateY(8px); opacity: 0; } }

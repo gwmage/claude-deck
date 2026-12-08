@@ -1566,6 +1566,7 @@ function renderFilePanel() {
   fp.hidden = !state.filePanel.open;
   $('#btn-files').classList.toggle('on', state.filePanel.open);
   for (const b of fp.querySelectorAll('.fp-tabs button')) b.classList.toggle('active', b.dataset.mode === state.filePanel.mode);
+  updateFilesBadge();
   if (!state.filePanel.open) return;
   const tab = activeTab();
   if (!tab) {
@@ -1669,9 +1670,10 @@ async function pollRecent(force = false) {
     tab.recentFiles = files;
     if (prev) {
       const fresh = files.filter((f) => !prev.has(f.path) && VIEWABLE.test(f.path));
-      for (const f of fresh.slice(0, 3)) fileToast(tab, f);
+      tab.unseenFiles = (tab.unseenFiles || 0) + fresh.length;
     }
     if (state.filePanel.open && state.filePanel.mode === 'recent' && state.activeId === tab.id) renderRecent(tab);
+    updateFilesBadge();
   } catch {
   } finally {
     tab.polling = false;
@@ -1679,14 +1681,14 @@ async function pollRecent(force = false) {
 }
 setInterval(pollRecent, 5000);
 
-function fileToast(tab, f) {
-  const t = toast(
-    h('div', {}, `새 파일 · ${basename(f.path)}`, h('small', {}, `${tab.name} · ${f.rel || f.path}`)),
-    {
-      timeout: 10000,
-      actions: [{ label: '열기', primary: true, onClick: () => (t.close(), openFile(tab, f.path, '')) }],
-    }
-  );
+// 새 파일은 팝업 대신 📁 파일 버튼의 작은 숫자로만 알린다. '최근 변경'을 보면 사라진다.
+function updateFilesBadge() {
+  const tab = activeTab();
+  if (tab && state.filePanel.open && state.filePanel.mode === 'recent') tab.unseenFiles = 0;
+  const n = tab?.unseenFiles || 0;
+  const btn = $('#btn-files');
+  btn.querySelector('.files-badge')?.remove();
+  if (n) btn.append(h('span', { class: 'files-badge', title: `새 파일 ${n}개 · 최근 변경에서 확인` }, n > 99 ? '99+' : String(n)));
 }
 
 // ───────────────────────── viewer ─────────────────────────
@@ -1955,7 +1957,8 @@ function showMenu(x, y, items) {
 function toast(msg, { error = false, sticky = false, timeout = 3500, actions = [] } = {}) {
   const el = h('div', { class: `toast${error ? ' error' : ''}` },
     h('div', { class: 'tmsg' }, msg),
-    actions.map((a) => h('button', { class: a.primary ? 'primary btn-sm' : 'btn btn-sm', onclick: a.onClick }, a.label)));
+    actions.map((a) => h('button', { class: a.primary ? 'primary btn-sm' : 'btn btn-sm', onclick: a.onClick }, a.label)),
+    h('button', { class: 'toast-x', title: '닫기', 'aria-label': '닫기', onclick: () => close() }, '×'));
   $('#toasts').append(el);
   const close = () => el.remove();
   if (!sticky) setTimeout(close, error ? 7000 : timeout);
