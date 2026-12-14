@@ -210,7 +210,7 @@ function createTab(opts, { activate: doActivate = true } = {}) {
   term.onTitleChange((t) => {
     // ignore shell titles like "C:\WINDOWS\System32\cmd.exe"; keep Claude's task titles
     tab.title = /[\\/]|\.exe\b/i.test(t) ? '' : t.replace(/^[^\p{L}\p{N}]+/u, '').trim();
-    renderTabs();
+    if (tab.subtitle) tab.subtitle.textContent = tabSubtitle(tab);
     if (tab.id === state.activeId) updateTopbar();
   });
   term.attachCustomWheelEventHandler((ev) => {
@@ -1029,6 +1029,7 @@ function sidebarGroups() {
 // renders are held while a sidebar item is dragged or renamed (busy/idle changes re-render every second)
 let dragItem = null;
 let sidebarEditing = false;
+let sidebarLayout;
 
 function renderTabs() {
   const groups = sidebarGroups();
@@ -1037,14 +1038,22 @@ function renderTabs() {
   const attention = state.tabs.filter((t) => t.attention).length;
   document.title = attention ? `(${attention}) Claude Deck` : 'Claude Deck';
   if (dragItem || sidebarEditing) return;
+  // Keep click targets attached during terminal activity, focus changes and tab selection.
+  const layout = JSON.stringify(groups.map(({ folder, hostId, tabs }) => [
+    folder ? [folder.id, folder.name, folder.collapsed] : hostId,
+    tabs.map(t => [t.id, t.hostId, hostById(t.hostId).name, t.program, t.tmux, headroomOn(t)]),
+  ]));
+  if (layout === sidebarLayout) {
+    for (const t of state.tabs) updateTabItem(t);
+    return;
+  }
+  sidebarLayout = layout;
 
   const nav = $('#tabs');
   nav.replaceChildren();
   for (const g of groups) {
     const f = g.folder;
     if (f) {
-      // a collapsed folder still shows its active tab and any tab asking for attention
-      const shown = f.collapsed ? g.tabs.filter((t) => t.id === state.activeId || t.attention) : g.tabs;
       nav.append(
         h('div', {
           class: `group-title folder${f.collapsed ? ' collapsed' : ''}`,
@@ -1070,7 +1079,7 @@ function renderTabs() {
           },
         }, '⋯'))
       );
-      const box = h('div', { class: 'folder-tabs', 'data-box': f.id }, shown.map((t) => tabItem(t, true)));
+      const box = h('div', { class: 'folder-tabs', 'data-box': f.id }, g.tabs.map((t) => tabItem(t, true)));
       if (!g.tabs.length) box.append(h('div', { class: 'folder-empty' }, '세션을 여기로 끌어다 놓으세요'));
       nav.append(box);
       continue;
@@ -1086,15 +1095,30 @@ function renderTabs() {
   }
 }
 
-function tabItem(t, inFolder) {
-  const idx = state.tabs.indexOf(t);
+function tabSubtitle(t) {
+  return t.title && t.status === 'running' ? t.title : shortPath(t.cwd);
+}
+
+function updateTabItem(t) {
   const st = tabStateClass(t);
   const host = hostById(t.hostId);
-  return h('div', {
-    class: `tab st-${st}${t.id === state.activeId ? ' active' : ''}`,
+  const active = t.id === state.activeId;
+  t.row.className = `tab st-${st}${active ? ' active' : ''}`;
+  t.row.hidden = !!folderById(t.folder)?.collapsed && !active && !t.attention;
+  t.row.title = `${STATUS_LABEL[st] || st}\n${host.name}: ${t.cwd}\n${t.command || '(셸)'}\n\n더블클릭: 이름 변경 · 우클릭: 메뉴 · 드래그: 순서 변경`;
+  const name = $('.tab-name', t.row);
+  if (name.textContent !== t.name) name.textContent = t.name;
+  const subtitle = tabSubtitle(t);
+  if (t.subtitle.textContent !== subtitle) t.subtitle.textContent = subtitle;
+}
+
+function tabItem(t, inFolder) {
+  const idx = state.tabs.indexOf(t);
+  const host = hostById(t.hostId);
+  t.subtitle = h('span');
+  t.row = h('div', {
     draggable: 'true',
     'data-id': t.id,
-    title: `${STATUS_LABEL[st] || st}\n${host.name}: ${t.cwd}\n${t.command || '(셸)'}\n\n더블클릭: 이름 변경 · 우클릭: 메뉴 · 드래그: 순서 변경`,
     onclick: () => setActive(t.id),
     ondblclick: () => renameTab(t),
     oncontextmenu: (e) => {
@@ -1105,7 +1129,7 @@ function tabItem(t, inFolder) {
   h('span', { class: 'dot' }),
   h('div', { class: 'tab-text' },
     h('div', { class: 'tab-name' }, t.name),
-    h('div', { class: 'tab-sub' }, inFolder && isRemote(t) ? h('span', { class: 'host-tag' }, host.name + ' · ') : null, t.tmux ? h('span', { class: 'keep-tag', title: 'tmux 세션 ' + t.tmux }, '보존 · ') : null, headroomOn(t) ? h('span', { class: 'headroom-tag', title: 'Headroom 프록시를 거쳐 실행' }, 'headroom · ') : null, t.program && t.program !== 'claude' ? h('span', { class: 'prog-tag' }, t.program + ' · ') : null, t.title && t.status === 'running' ? t.title : shortPath(t.cwd))),
+    h('div', { class: 'tab-sub' }, inFolder && isRemote(t) ? h('span', { class: 'host-tag' }, host.name + ' · ') : null, t.tmux ? h('span', { class: 'keep-tag', title: 'tmux 세션 ' + t.tmux }, '보존 · ') : null, headroomOn(t) ? h('span', { class: 'headroom-tag', title: 'Headroom 프록시를 거쳐 실행' }, 'headroom · ') : null, t.program && t.program !== 'claude' ? h('span', { class: 'prog-tag' }, t.program + ' · ') : null, t.subtitle)),
   idx < 9 ? h('span', { class: 'tab-key' }, `^${idx + 1}`) : null,
   h('button', {
     class: 'tab-more',
@@ -1116,6 +1140,8 @@ function tabItem(t, inFolder) {
       tabMenu(t, r.right, r.bottom);
     },
   }, '⋯'));
+  updateTabItem(t);
+  return t.row;
 }
 
 // swap a name element for an input; Enter/blur saves, Esc cancels
@@ -1132,6 +1158,8 @@ function editInline(nameEl, value, save) {
     if (finished) return;
     finished = true;
     sidebarEditing = false;
+    if (item) item.draggable = true;
+    nameEl.textContent = value;
     if (ok && input.value.trim()) save(input.value.trim());
     renderTabs();
   };
@@ -1283,6 +1311,7 @@ tabsNav.addEventListener('dragover', (e) => {
 });
 tabsNav.addEventListener('drop', (e) => {
   if (!dragItem) return;
+  tabsNav.querySelector('.dragging')?.classList.remove('dragging');
   e.preventDefault();
   const t = dropTarget(e);
   dragItem = null;
@@ -1295,6 +1324,8 @@ tabsNav.addEventListener('dragleave', (e) => {
 });
 tabsNav.addEventListener('dragend', () => {
   if (!dragItem) return; // dropped: already rendered
+  tabsNav.querySelector('.dragging')?.classList.remove('dragging');
+  clearDropMarks();
   dragItem = null;
   renderTabs();
 });
