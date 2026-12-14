@@ -187,7 +187,12 @@ function createTab(opts, { activate: doActivate = true } = {}) {
     windowsPty: isRemote(tab) ? undefined : { backend: 'conpty', buildNumber: 26200 },
     // hyperlinks the program prints itself (OSC 8, as Claude Code does for URLs and files): without a handler xterm
     // shows a "could potentially be dangerous" confirm and then fails to open a window, so open them like typed links
-    linkHandler: { allowNonHttpProtocols: true, activate: (_ev, uri) => openOscLink(tab, uri) },
+    linkHandler: { allowNonHttpProtocols: true, activate: (_ev, uri, range) => {
+      // xterm gives embedded OSC 8 links priority over registered providers.
+      const bang = tab.program === 'codex' && codexBang(logicalLine(tab.term, range.start.y));
+      if (bang) return runBangModal(tab, bang.command);
+      openOscLink(tab, uri);
+    } },
   });
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
@@ -608,6 +613,17 @@ function openOscLink(tab, uri) {
   }
 }
 
+// Codex may prefix a reply with a bullet. Only use the displayed command line,
+// including wrapped cells, so the following explanation never enters the prompt.
+function codexBang(line) {
+  if (!line) return null;
+  const text = line.text.trimEnd();
+  const match = /^\s*(?:[•●*-]\s+)?(?:`(!\s+\S.*?)`|(!\s+\S.*))$/u.exec(text);
+  if (!match) return null;
+  const label = match[1] || match[2];
+  return { label, index: text.indexOf('!'), command: label.slice(1).trimStart() };
+}
+
 function registerFileLinks(tab) {
   const term = tab.term;
   term.registerLinkProvider({
@@ -627,6 +643,14 @@ function registerFileLinks(tab) {
           activate,
         });
       };
+      // Overlapping file links would otherwise suppress the command link.
+      if (tab.program === 'codex') {
+        const bang = codexBang(line);
+        if (bang) {
+          add(bang.index, bang.label, () => runBangModal(tab, bang.command));
+          return callback(links);
+        }
+      }
       const urls = [];
       let m;
       URL_RE.lastIndex = 0;
@@ -653,6 +677,7 @@ function registerFileLinks(tab) {
   // Claude hands over commands to run yourself as "! <command>"; clicking the "!" line types it back in.
   term.registerLinkProvider({
     provideLinks(y, callback) {
+      if (tab.program === 'codex') return callback(undefined);
       const line = term.buffer.active.getLine(y - 1);
       const text = line && !line.isWrapped ? line.translateToString(true) : '';
       const m = /^(\s*)! \S/.exec(text);
@@ -741,10 +766,12 @@ function runBangModal(tab, cmd) {
       tab.term.focus();
     }, agent ? 80 : 0);
   };
+  const codex = tab.program === 'codex';
   ta.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && e.ctrlKey) {
       e.preventDefault();
-      send(true);
+      if (codex) ta.setRangeText('\n', ta.selectionStart, ta.selectionEnd, 'end');
+      else send(true);
     }
   });
   const m = openModal({
@@ -755,7 +782,7 @@ function runBangModal(tab, cmd) {
     actions: [
       { label: '취소', onClick: () => m.close() },
       { label: '입력만', onClick: () => send(false) },
-      { label: '실행 (Ctrl+Enter)', primary: true, onClick: () => send(true) },
+      { label: codex ? '실행' : '실행 (Ctrl+Enter)', primary: true, onClick: () => send(true) },
     ],
   });
   setTimeout(() => ta.focus(), 0);
@@ -965,11 +992,13 @@ window.addEventListener(
       pasteInto(tab);
       return;
     }
-    // Ctrl+Enter / Shift+Enter → newline in Claude's prompt. xterm sends a plain CR (submit) for both;
-    // Windows Terminal sends LF (Ctrl+J), which Claude treats as "insert newline".
-    if ((e.ctrlKey || e.shiftKey) && !e.altKey && !e.metaKey && e.key === 'Enter') {
+    // Send a literal newline to Codex without generating a submit key.
+    if ((e.ctrlKey || e.shiftKey) && !e.altKey && !e.metaKey && (e.key === 'Enter' || e.code === 'Enter' || e.code === 'NumpadEnter')) {
       stop();
-      if (tab.status === 'running') deck.input(tab.id, '\n');
+      if (tab.status !== 'running') return;
+      if (tab.program === 'codex') {
+        deck.input(tab.id, tab.term.modes.bracketedPasteMode ? '\x1b[200~\n\x1b[201~' : '\x1b[13;2u');
+      } else deck.input(tab.id, '\n');
     }
   },
   true

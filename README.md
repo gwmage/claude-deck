@@ -81,7 +81,8 @@ npm start
 - Claude Code가 파일을 고칠 때 터미널 오른쪽에 자동으로 뜨는 파일 변경(diff) 패널은 기본적으로 꺼 둡니다. 세션을 띄울 때 `~/.claude.json`(원격은 그 서버의)에 `diffSidebarOpen: false`를 반영하는 방식이고, 설정에서 켜고 끌 수 있습니다. 꺼져 있어도 그 세션에서 `/diff`로 수동 열람은 가능합니다.
 - 이미지(스크린샷)를 붙여넣으면 로컬은 임시 폴더에, 원격은 서버 `~/.claude-deck/uploads/`에 저장하고 그 경로를 입력창에 넣어줍니다.
 - 탐색기에서 파일을 끌어다 놓아도 똑같이 동작합니다.
-- `Ctrl+Enter`와 `Shift+Enter`는 Claude 입력창 줄바꿈.
+- `Ctrl+Enter`와 `Shift+Enter`로 Claude와 Codex 입력창에서 줄을 바꿉니다.
+- Codex 답변에서 `! python3 script.py`처럼 `!`로 시작하는 명령을 클릭하면 확인창이 열립니다. 파일 경로를 클릭해도 같은 창이 열립니다. `Ctrl+Enter`로 줄을 바꾸고, 내용을 확인한 뒤 `입력만` 또는 `실행`을 선택하세요.
 
 ## 창을 하나 더 띄우기
 
