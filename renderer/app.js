@@ -1,5 +1,5 @@
 'use strict';
-/* global Terminal, FitAddon, Unicode11Addon, marked, deck */
+/* global Terminal, FitAddon, Unicode11Addon, marked, deck, HEADROOM_TOOLS, headroomOn, launchCommand, modesFor, isAgent, continueCommand, freshCommand, switchCommand */
 
 // ───────────────────────── helpers ─────────────────────────
 const $ = (s, el = document) => el.querySelector(s);
@@ -35,7 +35,7 @@ const state = {
   tabs: [],
   folders: [],
   activeId: null,
-  settings: { fontSize: 14, localShell: 'auto', notify: true, programs: ['claude'], copyOnSelect: true, appMouse: false, hideDiffSidebar: true },
+  settings: { fontSize: 14, localShell: 'auto', notify: true, programs: ['claude', 'codex'], copyOnSelect: true, appMouse: false, hideDiffSidebar: true },
   favorites: [],
   recentPaths: {},
   filePanel: { open: false, mode: 'recent' },
@@ -44,12 +44,6 @@ const tabById = (id) => state.tabs.find((t) => t.id === id);
 const activeTab = () => tabById(state.activeId);
 const hostById = (id) => state.hosts.find((x) => x.id === id) || { id, name: id.replace(/^\w+:/, ''), kind: 'ssh' };
 const isRemote = (tab) => tab.hostId !== 'local';
-
-const MODES = [
-  { flag: '', label: '새 대화' },
-  { flag: '--continue', label: '마지막 대화 이어서 (--continue)' },
-  { flag: '--resume', label: '대화 골라서 재개 (--resume)' },
-];
 
 // Claude Code and tmux ask the terminal for full mouse reporting, and then a drag pans their UI instead
 // of selecting text. Unless the user hands the mouse over, drop those requests before xterm sees them.
@@ -124,30 +118,14 @@ const THEME = {
 const FONT = '"Cascadia Mono", "D2Coding", Consolas, "Malgun Gothic", monospace';
 
 // A tab runs either an agent program (claude, claude-glm, ...) followed by flags, or an arbitrary command.
-const programs = () => (state.settings.programs?.length ? state.settings.programs : ['claude']);
-const FLAG_RE = /\s(--continue|--resume|-c|-r)\b(\s+[0-9a-f-]{36})?/g;
+const programs = () => (state.settings.programs?.length ? state.settings.programs : ['claude', 'codex']);
 function inferProgram(cmd) {
   if (!cmd) return null;
-  const known = [...new Set([...programs(), 'claude'])].sort((a, b) => b.length - a.length);
+  const known = [...new Set([...programs(), 'claude', 'codex'])].sort((a, b) => b.length - a.length);
   return known.find((p) => cmd === p || cmd.startsWith(p + ' ')) || null;
 }
 const tmuxNameFor = (cwd) =>
   'deck-' + ((basename(cwd || '') || '').replace(/[^\w-]/g, '').slice(0, 24) || 'session') + '-' + Math.random().toString(36).slice(2, 6);
-const isAgent = (tab) => !!tab.program && (tab.command === tab.program || tab.command.startsWith(tab.program + ' '));
-// same program and args, re-flagged with --continue; a pinned "--resume <id>" is kept so the exact conversation reopens
-function continueCommand(tab) {
-  if (!isAgent(tab)) return tab.command;
-  const rest = tab.command.slice(tab.program.length);
-  if (/--resume\s+[0-9a-f-]{36}/.test(rest)) return tab.command;
-  return `${tab.program} --continue${rest.replace(FLAG_RE, '')}`;
-}
-function freshCommand(tab) {
-  if (!isAgent(tab)) return tab.command;
-  return tab.program + tab.command.slice(tab.program.length).replace(FLAG_RE, '');
-}
-// Headroom (context-compression proxy): `headroom wrap <tool> -- <tool args>` starts the proxy and runs the
-// tool through it. tab.command stays unwrapped so flag handling above is unchanged; the wrap is added at launch.
-const HEADROOM_TOOLS = new Set(['claude', 'codex', 'grok', 'copilot', 'aider', 'opencode', 'cline', 'continue', 'goose', 'openhands', 'openclaw', 'vibe', 'omp', 'zcode']);
 // Claude tabs record their conversation id (SessionStart hook, see main.js), so restarting resumes this tab's own
 // conversation; a bare --continue would pick whichever conversation in the folder was used last.
 const tracksSession = (tab, command) => /^claude\b/.test(tab.program || '') && (command === tab.program || command.startsWith(tab.program + ' '));
@@ -157,13 +135,6 @@ async function trackedCommand(tab, command) {
   if (sessionId) rest = rest.replace(/\s(--continue|-c|--resume\s+[0-9a-f-]{36})(?=\s|$)/, ' --resume ' + sessionId);
   return `${tab.program} --settings ${settingsArg}${rest}`;
 }
-const headroomOn = (tab) => !!tab.headroom && HEADROOM_TOOLS.has(tab.program);
-function launchCommand(tab, command) {
-  if (!headroomOn(tab) || !(command === tab.program || command.startsWith(tab.program + ' '))) return command;
-  const rest = command.slice(tab.program.length);
-  return `headroom wrap ${tab.program}${rest ? ' --' + rest : ''}`;
-}
-
 // ───────────────────────── terminal tabs ─────────────────────────
 function defaultName(hostId, cwd) {
   return uniqueName(cwd && cwd !== '~' ? basename(cwd) : hostId === 'local' ? '홈' : hostById(hostId).name);
@@ -316,6 +287,7 @@ async function startTab(tab, command = tab.command) {
       id: tab.id,
       hostId: tab.hostId,
       cwd: tab.cwd,
+      program: tab.program,
       command: launchCommand(tab, command),
       tmux: tab.tmux,
       cols: tab.term.cols,
@@ -346,7 +318,7 @@ async function convertToKeep(t) {
     title: '세션 보존으로 전환',
     message:
       '"' + t.name + '" 대화를 서버의 tmux 안에서 다시 띄웁니다.\n' +
-      '대화 내용은 이어지지만, 지금 진행 중인 응답은 한 번 끊깁니다.\n' +
+      (t.program === 'codex' ? 'Codex는 이 폴더의 최근 대화 또는 지정한 ID로 재개합니다. ' : '') + '진행 중인 응답은 끊깁니다.\n' +
       '전환 후에는 창을 닫거나 컴퓨터를 꺼도 서버에서 계속 돌아갑니다.',
     okLabel: '전환',
   });
@@ -364,7 +336,7 @@ async function toggleHeadroom(t) {
     title: on ? 'Headroom 적용' : 'Headroom 해제',
     message:
       '"' + t.name + '" 세션을 ' + (on ? 'Headroom 프록시를 거치도록' : 'Headroom 없이') + ' 다시 시작합니다.\n' +
-      '대화 내용은 이어지지만, 지금 진행 중인 응답은 한 번 끊깁니다.' +
+      (t.program === 'codex' ? 'Codex는 이 폴더의 최근 대화 또는 지정한 ID로 재개합니다. ' : '') + '진행 중인 응답은 끊깁니다.' +
       (on ? '\n' + (isRemote(t) ? '서버' : '이 컴퓨터') + '에 headroom이 설치되어 있어야 합니다.' : ''),
     okLabel: on ? '적용' : '해제',
   });
@@ -407,7 +379,7 @@ async function closeTab(tab, { confirm = true } = {}) {
       title: '보존 세션 닫기',
       message:
         '"' + tab.name + '"은 서버의 tmux 세션(' + tab.tmux + ')에서 돌고 있습니다.\n' +
-        '연결만 끊으면 Claude는 서버에서 계속 실행되고, 새 세션 창에서 다시 붙을 수 있습니다.',
+        '연결만 끊으면 프로그램은 서버에서 계속 실행되고, 새 세션 창에서 다시 붙을 수 있습니다.',
       choices: [
         { value: 'kill', label: '서버 세션까지 종료', danger: true },
         { value: 'detach', label: '연결만 끊기', primary: true },
@@ -418,7 +390,7 @@ async function closeTab(tab, { confirm = true } = {}) {
   } else if (alive && confirm) {
     const ok = await confirmModal({
       title: '세션을 닫을까요?',
-      message: '"' + tab.name + '" 세션이 실행 중입니다.\n닫으면 이 세션의 Claude가 종료됩니다.',
+      message: '"' + tab.name + '" 세션이 실행 중입니다.\n닫으면 이 세션의 프로그램이 종료됩니다.',
       okLabel: '세션 닫기',
       danger: true,
     });
@@ -778,7 +750,7 @@ function runBangModal(tab, cmd) {
   const m = openModal({
     title: '명령 실행',
     body: h('div', {},
-      h('div', { class: 'prompt-msg' }, agent ? 'Claude 입력창에 ! 명령으로 넣습니다. 내용을 확인하고 필요하면 고치세요.' : '터미널에 입력합니다. 내용을 확인하고 필요하면 고치세요.'),
+      h('div', { class: 'prompt-msg' }, agent ? '입력창에 ! 명령으로 넣습니다. 내용을 확인하고 필요하면 고치세요.' : '터미널에 입력합니다. 내용을 확인하고 필요하면 고치세요.'),
       h('div', { class: 'field' }, ta)),
     actions: [
       { label: '취소', onClick: () => m.close() },
@@ -1581,7 +1553,7 @@ function renderFilePanel() {
 function atButton(tab, fullPath) {
   return h('button', {
     class: 'fat',
-    title: 'Claude 입력창에 @경로로 넣기',
+    title: '입력창에 @경로로 넣기',
     onclick: (e) => {
       e.stopPropagation();
       const base = tab.resolvedCwd || '';
@@ -1608,7 +1580,7 @@ function renderRecent(tab) {
     return;
   }
   if (!tab.recentFiles.length) {
-    list.append(h('div', { class: 'muted pad' }, '아직 없습니다. Claude가 파일을 만들거나 고치면 여기에 뜨고, 새 문서는 알림으로도 알려드립니다.'));
+    list.append(h('div', { class: 'muted pad' }, '아직 없습니다. 프로그램이 파일을 만들거나 고치면 여기에 뜨고, 새 문서는 알림으로도 알려드립니다.'));
     return;
   }
   for (const f of tab.recentFiles) {
@@ -2010,8 +1982,8 @@ async function newSessionModal(preset = {}) {
   let lastProg = preset.program || state.lastProgram || programs()[0];
   const progSel = h('select', {}, programOptions(lastProg));
   const customIn = h('input', { type: 'text', spellcheck: 'false', placeholder: '예: npm run dev', style: 'margin-top:6px' });
-  const modeSel = h('select', {}, MODES.map((x) => h('option', { value: x.flag }, x.label)));
-  const argsIn = h('input', { type: 'text', spellcheck: 'false', placeholder: '예: --model opus   --dangerously-skip-permissions' });
+  const modeSel = h('select', {});
+  const argsIn = h('input', { type: 'text', spellcheck: 'false' });
   const nameIn = h('input', { type: 'text', placeholder: '비워두면 폴더 이름' });
   const favChk = h('input', { type: 'checkbox' });
   const keepChk = h('input', { type: 'checkbox', checked: state.lastKeep !== false });
@@ -2050,7 +2022,7 @@ async function newSessionModal(preset = {}) {
               createTab({
                 hostId: hostForLive,
                 cwd: x.cwd || '~',
-                command: programs()[0],
+                command: x.codex ? 'codex' : programs()[0],
                 tmux: x.name,
                 name: x.name.replace(/^deck-/, '').replace(/-[a-z0-9]{4}$/, ''),
               });
@@ -2061,7 +2033,17 @@ async function newSessionModal(preset = {}) {
   const agentFields = h('div', {},
     h('div', { class: 'field' }, h('label', {}, '대화'), modeSel),
     h('div', { class: 'field' }, h('label', {}, '추가 옵션 (선택)'), argsIn));
+  const optionsByProgram = new Map();
+  let previousProgram;
   const syncProgFields = () => {
+    const program = progSel.value;
+    if (previousProgram) optionsByProgram.set(previousProgram, argsIn.value);
+    argsIn.value = optionsByProgram.get(program) || '';
+    previousProgram = program;
+    argsIn.placeholder = program === 'codex' ? '예: --sandbox workspace-write' : '예: --model opus';
+    const index = Math.max(0, modeSel.selectedIndex);
+    modeSel.replaceChildren(...modesFor(program).map((x) => h('option', { value: x.flag }, x.label)));
+    modeSel.selectedIndex = index;
     customIn.hidden = progSel.value !== '__custom';
     agentFields.hidden = progSel.value === '__custom' || progSel.value === '__shell';
     headRow.hidden = !HEADROOM_TOOLS.has(progSel.value);
@@ -2160,13 +2142,12 @@ function changeProgramModal(t) {
   const apply = (keepConversation) => {
     const program = sel.value;
     if (program === '__add') return;
-    const rest = isAgent(t) ? t.command.slice(t.program.length) : '';
+    t.command = switchCommand(t, program, keepConversation);
     t.program = program;
-    t.command = program + rest;
     persistTabs();
     renderTabs();
     m.close();
-    restartTab(t, keepConversation ? continueCommand(t) : freshCommand(t));
+    restartTab(t);
   };
   const m = openModal({
     title: `"${t.name}" 실행 프로그램 변경`,
@@ -2175,7 +2156,7 @@ function changeProgramModal(t) {
       h('div', { class: 'prompt-msg' }, `지금: ${t.command || '(셸)'}`),
       h('div', { class: 'hint' },
         '바꾸면 이 탭의 세션을 다시 시작합니다. 같은 대화 기록을 쓰는 래퍼(claude-glm 등)라면 이어서 시작할 수 있고, ' +
-        '별도 설정 폴더를 쓰는 프로그램이면 새 대화로 시작하세요.')),
+        'Claude와 Codex 사이에서는 추가 옵션이 초기화됩니다. 이어서 시작하면 선택한 프로그램의 최근 대화가 열립니다.')),
     actions: [
       { label: '취소', onClick: () => m.close() },
       { label: '새 대화로 시작', onClick: () => apply(false) },
@@ -2353,13 +2334,13 @@ function settingsModal() {
       h('div', { class: 'field' }, h('label', {}, '글꼴 크기'), font, h('div', { class: 'hint' }, 'Ctrl + = / Ctrl + - 로도 조절됩니다.')),
       h('div', { class: 'field' }, h('label', {}, '로컬 세션 셸'), shellSel, h('div', { class: 'hint' }, '다음에 여는 로컬 세션부터 적용됩니다.')),
       h('div', { class: 'field' }, h('label', {}, '실행 프로그램'), progs,
-        h('div', { class: 'hint' }, '한 줄에 하나씩 적습니다. 새 세션 창과 탭 메뉴의 "실행 프로그램 변경"에 나옵니다. 예: claude, claude-glm')),
+        h('div', { class: 'hint' }, '한 줄에 하나씩 적습니다. 새 세션 창과 탭 메뉴의 "실행 프로그램 변경"에 나옵니다. 예: claude, codex, claude-glm')),
       h('label', { class: 'check' }, copySel, '마우스로 선택하면 바로 복사 (Ctrl+C 없이)'),
-      h('label', { class: 'check' }, appMouse, '터미널 앱에 마우스 넘기기 (Claude 클릭·휠을 쓰는 대신, 드래그 선택은 Shift 필요)'),
+      h('label', { class: 'check' }, appMouse, '터미널 앱에 마우스 넘기기 (앱 클릭·휠을 쓰는 대신, 드래그 선택은 Shift 필요)'),
       h('label', { class: 'check' }, diffOff, 'Claude가 고친 파일(diff 패널)을 터미널 오른쪽에 자동으로 띄우지 않기'),
       h('div', { class: 'hint' }, '세션을 새로 열 때마다 ~/.claude.json(원격은 해당 서버의)에 적용됩니다. 끈 뒤에도 그 세션에서 /diff로 수동 열람은 가능합니다.'),
       h('label', { class: 'check' }, autoResume, '앱을 켤 때 이전에 열려 있던 세션을 모두 자동으로 이어서 시작'),
-      h('label', { class: 'check' }, notify, '창이 백그라운드일 때 Claude 응답 완료를 Windows 알림으로 받기')),
+      h('label', { class: 'check' }, notify, '창이 백그라운드일 때 응답 완료를 Windows 알림으로 받기')),
     actions: [
       { label: '취소', onClick: () => m.close() },
       {
@@ -2367,7 +2348,7 @@ function settingsModal() {
         primary: true,
         onClick: () => {
           const list = progs.value.split('\n').map((x) => x.trim()).filter(Boolean);
-          state.settings = { ...s, localShell: shellSel.value, notify: notify.checked, copyOnSelect: copySel.checked, appMouse: appMouse.checked, hideDiffSidebar: diffOff.checked, autoResume: autoResume.checked, programs: list.length ? list : ['claude'] };
+          state.settings = { ...s, localShell: shellSel.value, notify: notify.checked, copyOnSelect: copySel.checked, appMouse: appMouse.checked, hideDiffSidebar: diffOff.checked, autoResume: autoResume.checked, programs: list.length ? list : ['claude', 'codex'] };
           if (!appMouse.checked) for (const t of state.tabs) t.term.write(MOUSE_OFF); // release a mouse grab already in effect
           setFontSize(parseInt(font.value, 10) || 14);
           m.close();
@@ -2433,7 +2414,7 @@ function updateModal(r) {
   const [hosts, cfg] = await Promise.all([deck.hosts(), deck.getConfig()]);
   state.hosts = hosts;
   state.settings = { ...state.settings, ...(cfg.settings || {}) };
-  if (!state.settings.programs?.length) state.settings.programs = ['claude'];
+  if (!state.settings.programs?.length) state.settings.programs = ['claude', 'codex'];
   state.favorites = cfg.favorites || [];
   state.recentPaths = cfg.recentPaths || {};
   state.folders = cfg.folders || [];

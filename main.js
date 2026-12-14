@@ -27,7 +27,7 @@ const DEFAULT_CONFIG = {
   folders: [],
   activeTab: null,
   knownHosts: {},
-  settings: { fontSize: 14, localShell: 'auto', notify: true, programs: ['claude'], copyOnSelect: true, appMouse: false, hideDiffSidebar: true, autoResume: false },
+  settings: { fontSize: 14, localShell: 'auto', notify: true, programs: ['claude', 'codex'], codexAdded: true, copyOnSelect: true, appMouse: false, hideDiffSidebar: true, autoResume: false },
 };
 let config = structuredClone(DEFAULT_CONFIG);
 const configPath = () => path.join(app.getPath('userData'), 'config.json');
@@ -47,6 +47,10 @@ function loadConfig() {
       raw = JSON.stringify(seed);
     }
     const loaded = JSON.parse(raw);
+    // Add Codex once, preserving custom programs and later removals in Settings.
+    if (!loaded.settings?.codexAdded && loaded.settings?.programs?.length) {
+      if (!loaded.settings.programs.includes('codex')) loaded.settings.programs.push('codex');
+    }
     config = {
       ...structuredClone(DEFAULT_CONFIG),
       ...loaded,
@@ -487,7 +491,7 @@ const TMUX_NAME_RE = /^[\w.-]{1,64}$/;
 
 // Shell line typed into the remote login shell. With `tmux`, the program runs inside a named tmux
 // session: reconnecting attaches to it if it still exists, so Claude survives SSH drops and app restarts.
-function buildRemoteLine(dir, command, tmux) {
+function buildRemoteLine(dir, command, tmux, program) {
   if (!tmux) {
     const parts = [];
     if (dir) parts.push(`cd ${shq(dir)}`);
@@ -500,6 +504,7 @@ function buildRemoteLine(dir, command, tmux) {
   const create = [
     `tmux new-session -s ${shq(tmux)}${dir ? ' -c ' + shq(dir) : ''}`,
     'set-option status off',
+    ...(program === 'codex' ? ['set-option @deck_program codex'] : []),
     'set-option mouse on',
     'set-option set-titles on',
     "set-option set-titles-string '#T'",
@@ -517,7 +522,7 @@ function openShell(entry, cols, rows) {
   );
 }
 
-async function startRemote({ id, hostId, cwd, command, cols, rows, tmux }) {
+async function startRemote({ id, hostId, cwd, command, cols, rows, tmux, program }) {
   let entry = await getConn(hostId);
   let dir = null;
   if (cwd) {
@@ -550,7 +555,7 @@ async function startRemote({ id, hostId, cwd, command, cols, rows, tmux }) {
     if (sessions.get(id) === s) sessions.delete(id);
     send('session:exit', id, null);
   });
-  stream.write(buildRemoteLine(dir, command, tmux) + '\n');
+  stream.write(buildRemoteLine(dir, command, tmux, program) + '\n');
   rememberPath(hostId, cwd || '~');
   return { cwd: dir };
 }
@@ -558,14 +563,14 @@ async function startRemote({ id, hostId, cwd, command, cols, rows, tmux }) {
 ipcMain.handle('tmux:list', async (_e, hostId) => {
   const { out } = await remoteExec(
     hostId,
-    "tmux list-sessions -F '#{session_name}\t#{session_created}\t#{session_attached}\t#{pane_current_path}' 2>/dev/null"
+    "tmux list-sessions -F '#{session_name}\t#{session_created}\t#{session_attached}\t#{pane_current_path}\t#{@deck_program}' 2>/dev/null"
   );
   return out
     .split('\n')
     .filter(Boolean)
     .map((l) => {
-      const [name, created, attached, cwd] = l.split('\t');
-      return { name, created: Number(created) * 1000, attached: Number(attached), cwd };
+      const [name, created, attached, cwd, program] = l.split('\t');
+      return { name, created: Number(created) * 1000, attached: Number(attached), cwd, codex: program === 'codex' };
     });
 });
 ipcMain.handle('tmux:kill', async (_e, { hostId, name }) => {
@@ -1124,7 +1129,6 @@ if (!app.requestSingleInstanceLock()) {
     app.setAppUserModelId('com.inspirio.claude-deck');
     Menu.setApplicationMenu(null);
     loadConfig();
-    enforceLocalDiffSidebar();
     createWindow();
   });
   app.on('window-all-closed', () => {
