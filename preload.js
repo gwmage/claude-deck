@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld('deck', {
   resize: (id, cols, rows) => ipcRenderer.send('session:resize', id, cols, rows),
   onData: on('session:data'),
   onExit: on('session:exit'),
+  onReconnecting: on('session:reconnecting'),
   onFocusTab: on('focus-tab'),
   tmuxList: invoke('tmux:list'),
   tmuxKill: invoke('tmux:kill'),

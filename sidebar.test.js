@@ -9,7 +9,7 @@ if (process.type === 'renderer') {
     takeInputs: () => inputs.splice(0),
     hosts: () => [{ id: 'local', name: 'Local' }],
     getConfig: () => ({ tabs: ['one', 'two'].map(id => ({ id, name: id, hostId: 'local' })) }),
-    onData: noop, onExit: noop, onFocusTab: noop, onPrompt: noop,
+    onData: noop, onExit: noop, onReconnecting: noop, onFocusTab: noop, onPrompt: noop,
     resize: noop, setConfig: noop, updateCheck: async () => null,
   });
 } else {
@@ -84,16 +84,28 @@ async function testCodexInput(wc, run, assert) {
   const write = text => run(`new Promise(resolve => testTab.term.write(${JSON.stringify(text)}, resolve))`);
   await write('\x1b[?2004h! ' + command + '\r\nNext paragraph\r\n\u2022 ! ' + command);
   await wait(80);
-  const click = async (col, row, expected = command) => {
+  const hoverCell = async (col, row) => {
     const point = await run(`(() => {
       const r = testTab.el.querySelector('.xterm-screen').getBoundingClientRect();
       return { x: Math.floor(r.left + (${col} + 0.5) * r.width / testTab.term.cols),
         y: Math.floor(r.top + (${row} + 0.5) * r.height / testTab.term.rows) };
     })()`);
-    wc.sendInputEvent({ type: 'mouseMove', ...point });
-    await wait(50);
+    // Chromium can coalesce mouse moves until mouseDown in a hidden window.
+    await run(`document.elementFromPoint(${point.x}, ${point.y}).dispatchEvent(new MouseEvent('mousemove',
+      { bubbles: true, clientX: ${point.x}, clientY: ${point.y} }))`);
+    return point;
+  };
+  const clickCell = async (col, row, checkHover = false) => {
+    const point = await hoverCell(col, row);
+    if (checkHover) {
+      assert.ok(await run("testTab.el.querySelector('.command-hover:not([hidden])') !== null"));
+      assert.equal(await run("getComputedStyle(testTab.el.querySelector('.xterm-screen')).cursor"), 'pointer');
+    }
     for (const type of ['mouseDown', 'mouseUp']) wc.sendInputEvent({ type, ...point, button: 'left', clickCount: 1 });
     await run('new Promise(resolve => setTimeout(resolve, 80))');
+  };
+  const click = async (col, row, expected = command) => {
+    await clickCell(col, row, true);
     assert.equal(await run("document.querySelector('.modal textarea')?.value"), expected);
   };
   const ctrlEnter = () => run(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown',
@@ -124,4 +136,39 @@ async function testCodexInput(wc, run, assert) {
   await ctrlEnter();
   assert.deepEqual(await run('deck.takeInputs()'), ['\x1b[13;2u']);
   console.log('Codex command clicks and Ctrl+Enter passed');
+  await write('\r\n\u2022 Queued follow-up inputs\r\n  ? 1 question\r\n    shift+\u2190 to answer');
+  await clickCell(7, 8);
+  await clickCell(10, 9);
+  assert.deepEqual(await run('deck.takeInputs()'), ['\x1b[1;2D', '\x1b[1;2D']);
+  await run(`document.querySelector('.tab.active .tab-more').focus();
+    for (const key of ['Shift', 'ArrowLeft', 'ArrowUp']) {
+      document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {
+        key, shiftKey: key !== 'ArrowUp', altKey: key === 'ArrowUp', bubbles: true, cancelable: true
+      }));
+    }`);
+  assert.deepEqual(await run('deck.takeInputs()'), ['\x1b[1;2D', '\x1b[1;3A']);
+  console.log('Codex queued question clicks and shortcuts passed');
+  await run("Object.assign(testTab, { hostId: 'remote', tmux: 'deck-test' }); void 0");
+  await write('\x1b[?1049h\x1b[2J\x1b[H' + 'x'.repeat(await run('testTab.term.cols')) + '\r\nwaiting');
+  await hoverCell(14, 1);
+  const highlighted = () => run("!testTab.el.querySelector('.command-hover').hidden");
+  assert.equal(await highlighted(), false);
+  await write('\x1b[2;1H\x1b[2K\u2502 \u2022 \x1b[32m!' + command + '\x1b[0m');
+  await run('new Promise(resolve => setTimeout(resolve, 100))');
+  assert.equal(await highlighted(), true, 'repaint under stationary pointer');
+  await click(14, 1);
+  await run("document.querySelector('.modal-foot button').click()");
+  await write('\x1b[2;1H\x1b[2Kordinary output');
+  await run('new Promise(resolve => setTimeout(resolve, 100))');
+  assert.equal(await highlighted(), false);
+  console.log('Codex alternate-screen command hover passed');
+  for (const gap of ['', ' ', '   ']) {
+    await write('\x1b[2;1H\x1b[2K!' + gap + command + '\r\n!echo next');
+    await click(0, 1);
+    await run("document.querySelector('.modal-foot button').click()");
+    await click(27, 1);
+    await run("document.querySelector('.modal-foot button').click()");
+    assert.equal(await run('bangCommand(testTab.term, 2)'), command);
+  }
+  console.log('Command hover and clicks with optional spaces passed');
 }

@@ -52,10 +52,10 @@ function switchCommand(tab, program, resume) {
 const HEADROOM_TOOLS = new Set(['claude', 'codex', 'grok', 'copilot', 'aider', 'opencode', 'cline', 'continue', 'goose', 'openhands', 'openclaw', 'vibe', 'omp', 'zcode']);
 const headroomOn = (tab) => !!tab.headroom && HEADROOM_TOOLS.has(tab.program);
 function launchCommand(tab, command) {
-  // Keep saved commands portable. Only the local Windows CLI needs the daemon workaround.
+  // Bypass managed daemon failures on both local and SSH hosts at launch only.
   if (tab.program === 'codex' && /^codex(?: |$)/.test(command)) {
     let args = normalizeCodexArgs(command.slice(tab.program.length));
-    if (tab.hostId === 'local' && !/\s--no-daemon(?=\s|$)/.test(args)) args = ' --no-daemon' + args;
+    if (!/\s--no-daemon(?=\s|$)/.test(args)) args = ' --no-daemon' + args;
     command = tab.program + args;
   }
   if (!headroomOn(tab) || !(command === tab.program || command.startsWith(tab.program + ' '))) return command;

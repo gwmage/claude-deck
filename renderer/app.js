@@ -187,11 +187,8 @@ function createTab(opts, { activate: doActivate = true } = {}) {
     windowsPty: isRemote(tab) ? undefined : { backend: 'conpty', buildNumber: 26200 },
     // hyperlinks the program prints itself (OSC 8, as Claude Code does for URLs and files): without a handler xterm
     // shows a "could potentially be dangerous" confirm and then fails to open a window, so open them like typed links
-    linkHandler: { allowNonHttpProtocols: true, activate: (_ev, uri, range) => {
-      // xterm gives embedded OSC 8 links priority over registered providers.
-      const bang = tab.program === 'codex' && codexBang(logicalLine(tab.term, range.start.y));
-      if (bang) return runBangModal(tab, bang.command);
-      openOscLink(tab, uri);
+    linkHandler: { allowNonHttpProtocols: true, activate: (ev, uri) => {
+      if (!ev.defaultPrevented) openOscLink(tab, uri);
     } },
   });
   const fit = new FitAddon.FitAddon();
@@ -207,6 +204,7 @@ function createTab(opts, { activate: doActivate = true } = {}) {
   // WebGL 렌더러(GPU 가속)는 장시간 켜두면 글리프 아틀라스가 오염돼 글자가 픽셀 단위로 깨지는
   // xterm.js의 알려진 문제가 있어 끄고 기본(캔버스) 렌더러를 쓴다.
   registerFileLinks(tab);
+  registerCommandHover(tab, host);
 
   term.onData((d) => {
     if (tab.status === 'running') deck.input(tab.id, d);
@@ -479,6 +477,15 @@ deck.onData((id, data) => {
   }
   tab.lastData = now;
 });
+deck.onReconnecting((id, reconnecting) => {
+  const tab = tabById(id);
+  if (!tab) return;
+  tab.status = reconnecting ? 'connecting' : 'running';
+  tab.busy = false;
+  if (reconnecting) tab.term.write('\r\n── SSH 연결이 끊겼습니다. tmux에 다시 연결합니다… ──\r\n');
+  renderTabs();
+  updateTopbar();
+});
 deck.onExit((id, code) => {
   const tab = tabById(id);
   if (!tab) return;
@@ -530,7 +537,7 @@ const MAX_LINK_ROWS = 30;
 // The text of the logical line that buffer row `y` (1-based) belongs to, plus the cell each character sits in.
 // isWrapped is not reliable: ConPTY re-emits a wrapped line as separate rows, and apps like Claude break long
 // tokens themselves and indent the continuation. So a row filled to the right edge is treated as continuing.
-function logicalLine(term, y) {
+function logicalLine(term, y, commandOnly = false) {
   const buf = term.buffer.active;
   const nc = buf.getNullCell();
   const cache = new Map();
@@ -571,7 +578,9 @@ function logicalLine(term, y) {
   const joins = (row) => {
     const b = read(row + 1);
     if (!b) return false;
+    if (commandOnly && CODEX_BANG_START.test(buf.getLine(row + 1).translateToString(true))) return false;
     if (b.wrapped) return 'hard';
+    if (commandOnly) return false;
     return b.first >= 0 && !BOX_RE.test(b.cells[b.first].ch) && filled(row) ? 'soft' : false;
   };
 
@@ -615,13 +624,90 @@ function openOscLink(tab, uri) {
 
 // Codex may prefix a reply with a bullet. Only use the displayed command line,
 // including wrapped cells, so the following explanation never enters the prompt.
-function codexBang(line) {
-  if (!line) return null;
-  const text = line.text.trimEnd();
-  const match = /^\s*(?:[•●*-]\s+)?(?:`(!\s+\S.*?)`|(!\s+\S.*))$/u.exec(text);
-  if (!match) return null;
-  const label = match[1] || match[2];
-  return { label, index: text.indexOf('!'), command: label.slice(1).trimStart() };
+const CODEX_BANG_START = /^[\s│┃└─]*(?:[•●›❯*-]\s*)?`?!(?![!=\[])\s*\S/u;
+const BANG_START = /^(\s*)!(?![!=\[])\s*\S/u;
+function codexBangAt(term, y) {
+  const line = logicalLine(term, y, true);
+  if (!line || !CODEX_BANG_START.test(line.text)) return null;
+  const start = line.text.indexOf('!');
+  let label = line.text.slice(start).trimEnd();
+  if (line.text[start - 1] === '`' && label.endsWith('`')) label = label.slice(0, -1);
+  const command = label.slice(1).trim();
+  if (!command) return null;
+  const a = line.pos[start], b = line.pos[start + label.length - 1];
+  return { command, left: a.y === y ? a.x - 1 : 0, right: b.y === y ? b.x + b.w - 1 : term.cols };
+}
+
+// xterm caches links by row. tmux can repaint a row under a stationary pointer,
+// and an embedded file link can take priority over the entire command.
+function registerCommandHover(tab, host) {
+  const term = tab.term;
+  const screen = host.querySelector('.xterm-screen');
+  const mark = h('div', { class: 'command-hover', hidden: true });
+  screen.append(mark);
+  let pointer, pressed, cachedRow, cachedBang;
+  function update() {
+    const hit = locate();
+    host.classList.toggle('over-command', !!hit);
+    mark.hidden = !hit;
+    return hit;
+  }
+  function locate() {
+    if (!pointer || tab.program !== 'codex' || tab.status !== 'running' || tab.id !== state.activeId) return;
+    const rect = screen.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const w = rect.width / term.cols, h = rect.height / term.rows;
+    const col = Math.floor((pointer.x - rect.left) / w), row = Math.floor((pointer.y - rect.top) / h);
+    if (row < 0 || row >= term.rows || col < 0 || col >= term.cols) return;
+    const y = term.buffer.active.viewportY + row + 1;
+    if (cachedRow !== y) {
+      cachedRow = y;
+      cachedBang = codexBangAt(term, y);
+    }
+    const bang = cachedBang;
+    if (!bang || col < bang.left || col >= bang.right) return;
+    Object.assign(mark.style, { left: bang.left * w + 'px', top: row * h + 'px',
+      width: (bang.right - bang.left) * w + 'px', height: h + 'px' });
+    return bang.command;
+  }
+  function track(e) {
+    pointer = { x: e.clientX, y: e.clientY };
+    return update();
+  }
+  host.addEventListener('mousemove', track, true);
+  host.addEventListener('mouseleave', () => { pressed = pointer = null; update(); });
+  function refresh() {
+    cachedRow = null;
+    if (pointer) update();
+  }
+  term.onWriteParsed(refresh);
+  term.onScroll(refresh);
+  term.onResize(refresh);
+  host.addEventListener('mousedown', e => {
+    pressed = e.button === 0 && !e.shiftKey ? track(e) : null;
+  }, true);
+  host.addEventListener('mouseup', e => {
+    const command = pressed;
+    pressed = null;
+    cachedRow = null;
+    if (!command || e.button !== 0 || track(e) !== command || term.hasSelection()) return;
+    // Suppress the nested file link but let xterm finish its selection on mouseup.
+    e.preventDefault();
+    runBangModal(tab, command);
+  }, true);
+}
+
+const SHIFT_LEFT = '\x1b[1;2D';
+const ALT_UP = '\x1b[1;3A';
+const ANSWER_HINT = /^(shift\+(?:←|left)|alt\+(?:↑|up))\s+to answer$/i;
+
+function codexQuestionKey(term, y, label) {
+  // The question count sits immediately above Codex's shortcut hint.
+  const hint = /^\?\s+\d+\s+questions?$/i.test(label)
+    ? term.buffer.active.getLine(y)?.translateToString(true).trim()
+    : label;
+  if (!hint || !ANSWER_HINT.test(hint)) return null;
+  return /^alt/i.test(hint) ? ALT_UP : SHIFT_LEFT;
 }
 
 function registerFileLinks(tab) {
@@ -645,11 +731,20 @@ function registerFileLinks(tab) {
       };
       // Overlapping file links would otherwise suppress the command link.
       if (tab.program === 'codex') {
-        const bang = codexBang(line);
-        if (bang) {
-          add(bang.index, bang.label, () => runBangModal(tab, bang.command));
+        const label = text.trim();
+        const questionKey = codexQuestionKey(term, y, label);
+        if (questionKey) {
+          add(text.indexOf(label), label, () => {
+            if (tab.status !== 'running' || tab.id !== state.activeId) return;
+            term.focus();
+            deck.input(tab.id, questionKey);
+          });
           return callback(links);
         }
+        if (codexBangAt(term, y)) return callback(undefined);
+      } else {
+        const row = term.buffer.active.getLine(y - 1);
+        if (row && !row.isWrapped && BANG_START.test(row.translateToString(true))) return callback(undefined);
       }
       const urls = [];
       let m;
@@ -680,7 +775,7 @@ function registerFileLinks(tab) {
       if (tab.program === 'codex') return callback(undefined);
       const line = term.buffer.active.getLine(y - 1);
       const text = line && !line.isWrapped ? line.translateToString(true) : '';
-      const m = /^(\s*)! \S/.exec(text);
+      const m = BANG_START.exec(text);
       if (!m) return callback(undefined);
       callback([{
         range: { start: { x: m[1].length + 1, y }, end: { x: text.length, y } },
@@ -729,7 +824,7 @@ function bangCommand(term, y) {
     if (!line) break;
     const raw = rowText(r);
     const t = raw.trim();
-    if (!t || BOX_RE.test(t[0]) || /^[⏺●❯✻✶]/.test(t) || /^! /.test(t)) break;
+    if (!t || BOX_RE.test(t[0]) || /^[⏺●❯✻✶]/.test(t) || BANG_START.test(t)) break;
     rows.push({ raw, line });
   }
   rows.forEach((x) => (x.end = endCol(x.line)));
@@ -981,6 +1076,17 @@ window.addEventListener(
     // only step aside for the app's own inputs; xterm's hidden textarea is not one of them
     const inAppInput = !!e.target.closest?.('input, select, textarea') && !e.target.closest?.('.xterm');
     if (!tab || inAppInput) return;
+    // Keep Codex's queue shortcuts working when a sidebar button still has focus.
+    if (tab.program === 'codex' && tab.status === 'running' && !e.ctrlKey && !e.metaKey && !e.isComposing) {
+      const left = e.shiftKey && !e.altKey && e.key === 'ArrowLeft';
+      const up = e.altKey && !e.shiftKey && e.key === 'ArrowUp';
+      if (left || up) {
+        stop();
+        tab.term.focus();
+        deck.input(tab.id, left ? SHIFT_LEFT : ALT_UP);
+        return;
+      }
+    }
     if (ctrl && isKey('c') && (e.shiftKey || tab.term.hasSelection())) {
       stop();
       copyFromTab(tab);
@@ -1522,7 +1628,7 @@ $('#btn-restart').addEventListener('click', () => {
   if (isAgent(tab)) {
     showMenu(r.left, r.bottom + 4, [
       tab.tmux && { label: '다시 연결 (서버 세션에 붙기)', onClick: () => reconnectTab(tab) },
-      { label: '이어서 다시 시작 (--continue)', onClick: () => restartTab(tab, continueCommand(tab)) },
+      { label: tab.program === 'codex' ? '이어서 다시 시작 (--no-daemon)' : '이어서 다시 시작 (--continue)', onClick: () => restartTab(tab, continueCommand(tab)) },
       { label: '새 대화로 다시 시작', onClick: () => restartTab(tab, freshCommand(tab)) },
     ]);
   } else restartTab(tab);

@@ -9,6 +9,7 @@ const { StringDecoder } = require('string_decoder');
 const { execFile, spawn } = require('child_process');
 const pty = require('node-pty');
 const { Client, utils: sshUtils } = require('ssh2');
+const { createShellPool } = require('./ssh-shell-pool');
 
 const HOME = os.homedir();
 const CACHE_DIR = path.join(os.tmpdir(), 'claude-deck');
@@ -209,7 +210,8 @@ async function checkHostKey(h, keyBuf) {
 }
 
 // ───────────────────────── ssh connections ─────────────────────────
-const conns = new Map(); // hostId -> { client, host, ready, sftp, home }
+const conns = new Map(); // SFTP and short-lived management commands only
+const shellPool = createShellPool(connectSSH);
 const passphraseCache = new Map();
 
 function candidateKeys(h) {
@@ -232,15 +234,25 @@ async function loadKey(file) {
   return Array.isArray(parsed) ? parsed[0] : parsed;
 }
 
-function getConn(hostId) {
+async function getConn(hostId) {
   const existing = conns.get(hostId);
   if (existing) return existing.ready;
+  const entry = connectSSH(hostId);
+  conns.set(hostId, entry);
+  const drop = () => {
+    if (conns.get(hostId) === entry) conns.delete(hostId);
+  };
+  entry.client.once('close', drop);
+  entry.ready.catch(drop);
+  return entry.ready;
+}
+
+function connectSSH(hostId) {
   const h = findHost(hostId);
-  if (!h || h.kind !== 'ssh') return Promise.reject(new Error(`알 수 없는 서버: ${hostId}`));
+  if (!h || h.kind !== 'ssh') throw new Error(`알 수 없는 서버: ${hostId}`);
 
   const client = new Client();
   const entry = { client, host: h, sftp: null, home: null };
-  conns.set(hostId, entry);
   const username = h.user || os.userInfo().username;
   const methods = [
     ...candidateKeys(h).map((file) => ({ type: 'publickey', file })),
@@ -284,16 +296,12 @@ function getConn(hostId) {
   }
 
   entry.ready = new Promise((resolve, reject) => {
-    const drop = () => {
-      if (conns.get(hostId) === entry) conns.delete(hostId);
-    };
     client.on('ready', () => resolve(entry));
     client.on('error', (err) => {
-      drop();
       reject(err.level === 'client-authentication' ? new Error(`${h.name} 인증 실패 (키/비밀번호를 확인하세요)`) : err);
     });
     client.on('close', () => {
-      drop();
+      entry.disconnected = true;
       reject(new Error('연결이 닫혔습니다'));
     });
     client.connect({
@@ -311,7 +319,7 @@ function getConn(hostId) {
       },
     });
   });
-  return entry.ready;
+  return entry;
 }
 
 // The cached connection above can go dead silently (sleep/wake, VPN flap, NAT idle
@@ -319,7 +327,8 @@ function getConn(hostId) {
 // with "Channel open failure". Detect that and drop the stale entry so callers retry
 // once against a fresh connection instead of failing outright.
 function isStaleChannelError(err) {
-  return !!err && /channel open failure/i.test(String(err.message || err));
+  // A numeric SSH refusal is a response from a live server, not transport loss.
+  return !!err && typeof err.reason !== 'number' && /channel open failure/i.test(String(err.message || err));
 }
 
 function dropConn(hostId, entry) {
@@ -516,14 +525,7 @@ function buildRemoteLine(dir, command, tmux, program) {
   );
 }
 
-function openShell(entry, cols, rows) {
-  return new Promise((resolve, reject) =>
-    entry.client.shell({ term: 'xterm-256color', cols, rows }, (err, st) => (err ? reject(err) : resolve(st)))
-  );
-}
-
-async function startRemote({ id, hostId, cwd, command, cols, rows, tmux, program }) {
-  let entry = await getConn(hostId);
+async function startRemote({ id, hostId, cwd, command, tmux, program }, s) {
   let dir = null;
   if (cwd) {
     dir = await resolveRemote(hostId, cwd);
@@ -535,27 +537,51 @@ async function startRemote({ id, hostId, cwd, command, cols, rows, tmux, program
     }
     if (!isDirMode(st.mode)) throw new Error(`폴더가 아닙니다: ${dir}`);
   }
-  let stream;
-  try {
-    stream = await openShell(entry, cols, rows);
-  } catch (err) {
-    if (!isStaleChannelError(err)) throw err;
-    dropConn(hostId, entry);
-    entry = await getConn(hostId);
-    stream = await openShell(entry, cols, rows);
-  }
-  const s = { kind: 'ssh', stream, hostId, killed: false };
-  sessions.set(id, s);
-  const dec = new StringDecoder('utf8');
-  const onData = (d) => send('session:data', id, dec.write(d));
-  stream.on('data', onData);
-  stream.stderr.on('data', onData);
-  stream.on('close', () => {
-    if (s.killed) return;
-    if (sessions.get(id) === s) sessions.delete(id);
+  const initial = buildRemoteLine(dir, command, tmux, program);
+  const current = () => !s.killed && sessions.get(id) === s;
+  const finish = () => {
+    if (!current()) return;
+    sessions.delete(id);
     send('session:exit', id, null);
-  });
-  stream.write(buildRemoteLine(dir, command, tmux, program) + '\n');
+  };
+
+  async function attach(line, reconnecting = false) {
+    if (!current()) return;
+    const { stream, entry } = await shellPool.open(hostId, s.cols, s.rows);
+    if (!current()) {
+      stream.close();
+      return;
+    }
+    s.stream = stream;
+    const dec = new StringDecoder('utf8');
+    const onData = d => {
+      if (current() && s.stream === stream) send('session:data', id, dec.write(d));
+    };
+    stream.on('data', onData);
+    stream.stderr.on('data', onData);
+    stream.once('close', () => {
+      if (!current() || s.stream !== stream) return;
+      s.stream = null;
+      // ssh2 emits client close before cleaning up its channels. A normal shell
+      // exit, tmux detach or deliberate tab close must never restart a session.
+      if (!tmux || !entry.disconnected) return finish();
+      send('session:reconnecting', id, true);
+      s.timer = setTimeout(async () => {
+        try {
+          // Attach only: never replay the launch command if the server session disappeared.
+          await attach(`exec tmux attach-session -t ${shq('=' + tmux)}`, true);
+        } catch (err) {
+          if (!current()) return;
+          send('session:data', id, `\r\n── 다시 연결 실패: ${err.message} ──\r\n`);
+          finish();
+        }
+      }, 1500);
+    });
+    stream.write(line + '\n');
+    if (reconnecting && current() && s.stream === stream) send('session:reconnecting', id, false);
+  }
+  await attach(initial);
+  if (!current()) return;
   rememberPath(hostId, cwd || '~');
   return { cwd: dir };
 }
@@ -583,9 +609,10 @@ function killSession(id) {
   if (!s) return;
   s.killed = true;
   sessions.delete(id);
+  clearTimeout(s.timer);
   try {
     if (s.kind === 'local') s.pty.kill();
-    else {
+    else if (s.stream) {
       try {
         s.stream.signal('HUP');
       } catch {}
@@ -596,20 +623,32 @@ function killSession(id) {
 
 ipcMain.handle('session:start', async (_e, opts) => {
   killSession(opts.id);
-  return opts.hostId === 'local' ? startLocal(opts) : startRemote(opts);
+  if (opts.hostId === 'local') return startLocal(opts);
+  const s = { kind: 'ssh', hostId: opts.hostId, cols: opts.cols, rows: opts.rows, killed: false };
+  sessions.set(opts.id, s);
+  try {
+    return await startRemote(opts, s);
+  } catch (err) {
+    if (sessions.get(opts.id) === s) killSession(opts.id);
+    throw err;
+  }
 });
 ipcMain.on('session:input', (_e, id, data) => {
   const s = sessions.get(id);
   if (!s) return;
   if (s.kind === 'local') s.pty.write(data);
-  else s.stream.write(data);
+  else s.stream?.write(data);
 });
 ipcMain.on('session:resize', (_e, id, cols, rows) => {
   const s = sessions.get(id);
   if (!s || !cols || !rows) return;
   try {
     if (s.kind === 'local') s.pty.resize(cols, rows);
-    else s.stream.setWindow(rows, cols, 0, 0);
+    else {
+      s.cols = cols;
+      s.rows = rows;
+      s.stream?.setWindow(rows, cols, 0, 0);
+    }
   } catch {}
 });
 ipcMain.handle('session:kill', (_e, id) => killSession(id));
@@ -1133,6 +1172,7 @@ if (!app.requestSingleInstanceLock()) {
   });
   app.on('window-all-closed', () => {
     for (const id of [...sessions.keys()]) killSession(id);
+    shellPool.close();
     for (const e of conns.values()) {
       try {
         e.client.end();

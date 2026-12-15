@@ -35,7 +35,7 @@ test('switching providers clears incompatible options', () => {
   assert.equal(continueCommand({ program: null, command: 'npm start' }), 'npm start');
 });
 
-test('local Codex bypasses the daemon at launch without changing saved commands', () => {
+test('local and SSH Codex bypass the daemon without changing saved commands', () => {
   for (const args of ['', ' resume', ' resume --last', ' resume ' + id, ' fork ' + id + ' -c key=value']) {
     const command = 'codex' + args;
     const tab = { ...codex(command), hostId: 'local' };
@@ -43,8 +43,15 @@ test('local Codex bypasses the daemon at launch without changing saved commands'
     assert.equal(launch, 'codex --no-daemon' + args);
     assert.equal(launchCommand(tab, launch), launch);
     assert.equal(tab.command, command);
-    assert.equal(launchCommand({ ...tab, hostId: 'ssh' }, command), command);
+    assert.equal(launchCommand({ ...tab, hostId: 'ubuntu' }, command), launch);
   }
+});
+
+test('remote tmux restarts preserve Codex options and explicit daemon flags', () => {
+  const tab = { ...codex('codex resume ' + id + ' --approve-for-me'), hostId: 'ubuntu', tmux: 'deck-test' };
+  assert.equal(launchCommand(tab, continueCommand(tab)), 'codex --no-daemon resume ' + id + ' --approve-for-me');
+  assert.equal(launchCommand(tab, freshCommand(tab)), 'codex --no-daemon --approve-for-me');
+  assert.equal(launchCommand(tab, 'codex --no-daemon resume'), 'codex --no-daemon resume');
 });
 
 test('daemon workaround works with Headroom and legacy favorites and leaves Claude alone', () => {
